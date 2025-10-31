@@ -1,0 +1,23 @@
+# Ignore environment files
+.env
+
+# Ignore Airflow logs and temp data
+airflow/logs/
+airflow/tmp/
+airflow/plugins/__pycache__/
+__pycache__/
+
+# Ignore Python cache files
+*.pyc
+*.pyo
+*.pyd
+__pycache__/
+
+# Ignore virtual environment folders
+venv/
+.env/
+env/
+
+# Ignore Docker artifacts
+*.pid
+*.log

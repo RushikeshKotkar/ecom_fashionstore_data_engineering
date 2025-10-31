@@ -1,0 +1,83 @@
+﻿services:
+  postgres-de:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: data_warehouse
+      POSTGRES_USER: de_user
+      POSTGRES_PASSWORD: de_password
+    ports:
+      - "5436:5432"
+    volumes:
+      - postgres_de_data:/var/lib/postgresql/data
+    networks:
+      - default
+      - ecommerce_network  # Add this
+
+  airflow-webserver:
+    image: apache/airflow:2.7.0
+    mem_limit: 2g
+    mem_reservation: 1g
+
+    environment:
+      AIRFLOW__WEBSERVER__WORKERS: 2
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql://de_user:de_password@postgres-de:5432/data_warehouse
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "your_secret_key_here_12345"
+      AIRFLOW__LOGGING__REMOTE_LOGGING: "false"
+      AIRFLOW__WEBSERVER__BASE_URL: "http://localhost:8082"
+      
+      # Your Snowflake Credentials
+      SNOWFLAKE_USER: "RUSHIKESHKOTKAR"
+      SNOWFLAKE_PASSWORD: "Rushikesh@1350"  
+      SNOWFLAKE_ACCOUNT: "OXZKSFT-KT83090"
+      SNOWFLAKE_WAREHOUSE: "COMPUTE_WH"
+      SNOWFLAKE_DATABASE: "ECOMMERCE_DB"
+      SNOWFLAKE_SCHEMA: "PUBLIC"
+    ports:
+      - "8082:8080"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+    depends_on:
+      - postgres-de
+    networks:
+      - default
+      - ecommerce_network  # Add this
+    command: ["airflow", "webserver"]
+
+  airflow-scheduler:
+    image: apache/airflow:2.7.0
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql://de_user:de_password@postgres-de:5432/data_warehouse
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "your_secret_key_here_12345"
+      AIRFLOW__LOGGING__REMOTE_LOGGING: "false"
+      
+      # Your Snowflake Credentials
+      SNOWFLAKE_USER: "RUSHIKESHKOTKAR"
+      SNOWFLAKE_PASSWORD: "Rushikesh@1350" 
+      SNOWFLAKE_ACCOUNT: "OXZKSFT-KT83090"
+      SNOWFLAKE_WAREHOUSE: "COMPUTE_WH"
+      SNOWFLAKE_DATABASE: "ECOMMERCE_DB"
+      SNOWFLAKE_SCHEMA: "PUBLIC"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+    depends_on:
+      - postgres-de
+    networks:
+      - default
+      - ecommerce_network  # Add this
+    command: ["airflow", "scheduler"]
+
+volumes:
+  postgres_de_data:
+
+networks:
+  ecommerce_network:
+    external: true
+    name: ecommerce_clothing_analytics_default  # Connect to existing network
