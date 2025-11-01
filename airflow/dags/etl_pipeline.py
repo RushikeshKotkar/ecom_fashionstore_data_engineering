@@ -70,6 +70,8 @@ def create_tables():
             last_name VARCHAR(100),
             email VARCHAR(255), 
             city VARCHAR(100),
+            full_name VARCHAR(255),
+            email_domain VARCHAR(100),
             loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
@@ -89,6 +91,8 @@ def create_tables():
                     last_name STRING,
                     email STRING,
                     city STRING,
+                    full_name STRING,
+                    email_domain STRING,
                     loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
                 )
             """)
@@ -171,15 +175,79 @@ def extract_customers():
         conn.close()
         print("🔧 Database connection closed")
 
-def load_customers(**context):
+def transform_customers(**context):
+    """Transform the extracted customer data"""
+    # Pull data from the extraction task
     customers_df = context['ti'].xcom_pull(task_ids='extract_customers')
+    
+    if customers_df.empty:
+        print("❌ No data to transform")
+        return pd.DataFrame()
+    
+    print(f"🔄 Starting transformation on {len(customers_df)} customers...")
+    print(f"📊 Original data shape: {customers_df.shape}")
+    
+    # Make a copy to avoid modifying the original
+    transformed_df = customers_df.copy()
+    
+    # ========== TRANSFORMATION LOGIC ==========
+    
+    # 1. CLEANING: Standardize text fields
+    print("🧹 Cleaning text fields...")
+    transformed_df['first_name'] = transformed_df['first_name'].str.title().str.strip()
+    transformed_df['last_name'] = transformed_df['last_name'].str.title().str.strip()
+    transformed_df['city'] = transformed_df['city'].str.title().str.strip()
+    
+    # 2. CLEANING: Standardize email (lowercase)
+    transformed_df['email'] = transformed_df['email'].str.lower().str.strip()
+    
+    # 3. FILTERING: Remove records with missing critical data
+    original_count = len(transformed_df)
+    transformed_df = transformed_df.dropna(subset=['customer_id', 'email'])
+    print(f"📊 Removed {original_count - len(transformed_df)} records with missing customer_id or email")
+    
+    # 4. FILTERING: Remove invalid emails
+    original_count = len(transformed_df)
+    transformed_df = transformed_df[transformed_df['email'].str.contains('@', na=False)]
+    print(f"📊 Removed {original_count - len(transformed_df)} records with invalid emails")
+    
+    # 5. ENRICHING: Add new calculated columns
+    print("✨ Adding new columns...")
+    transformed_df['full_name'] = transformed_df['first_name'] + ' ' + transformed_df['last_name']
+    
+    # 6. ENRICHING: Add domain from email
+    transformed_df['email_domain'] = transformed_df['email'].str.split('@').str[1]
+    
+    # 7. DEDUPLICATION: Remove duplicates based on customer_id (keep last occurrence)
+    original_count = len(transformed_df)
+    transformed_df = transformed_df.drop_duplicates(subset=['customer_id'], keep='last')
+    print(f"🔍 Removed {original_count - len(transformed_df)} duplicate customer records")
+    
+    # ========== DATA QUALITY CHECKS ==========
+    print("📋 Data Quality Report:")
+    print(f"   - Total records: {len(transformed_df):,}")
+    print(f"   - Null in customer_id: {transformed_df['customer_id'].isnull().sum()}")
+    print(f"   - Null in email: {transformed_df['email'].isnull().sum()}")
+    print(f"   - Unique customers: {transformed_df['customer_id'].nunique():,}")
+    print(f"   - Final data shape: {transformed_df.shape}")
+    
+    # Show sample of transformed data
+    print("🔍 Sample of transformed data:")
+    print(transformed_df[['customer_id', 'first_name', 'last_name', 'email', 'city']].head(3))
+    
+    print("✅ Transformation completed successfully")
+    return transformed_df
+
+def load_customers(**context):
+    # Pull from transform instead of extract
+    customers_df = context['ti'].xcom_pull(task_ids='transform_customers')
     
     if customers_df.empty:
         print("❌ No data to load")
         return "No data loaded"
     
-    print(f"🔄 Starting to load {len(customers_df)} customers...")
-    print(f"📊 DataFrame memory usage: {customers_df.memory_usage(deep=True).sum() / 1024 / 1024:.2f} MB")
+    print(f"🔄 Starting to load {len(customers_df)} transformed customers...")
+    print(f"📊 Transformed DataFrame columns: {list(customers_df.columns)}")
     
     results = []
     
@@ -209,10 +277,18 @@ def load_to_postgres(df):
         inserted_count = 0
         for _, row in df.iterrows():
             cur.execute("""
-                INSERT INTO dim_customers (customer_id, first_name, last_name, email, city)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (customer_id) DO NOTHING
-            """, (row['customer_id'], row['first_name'], row['last_name'], row['email'], row['city']))
+                INSERT INTO dim_customers (customer_id, first_name, last_name, email, city, full_name, email_domain)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (customer_id) DO UPDATE SET
+                    first_name = EXCLUDED.first_name,
+                    last_name = EXCLUDED.last_name,
+                    email = EXCLUDED.email,
+                    city = EXCLUDED.city,
+                    full_name = EXCLUDED.full_name,
+                    email_domain = EXCLUDED.email_domain,
+                    loaded_at = CURRENT_TIMESTAMP
+            """, (row['customer_id'], row['first_name'], row['last_name'], row['email'], 
+                  row['city'], row['full_name'], row['email_domain']))
             if cur.rowcount > 0:
                 inserted_count += 1
         
@@ -220,7 +296,7 @@ def load_to_postgres(df):
         cur.execute("SELECT COUNT(*) FROM dim_customers")
         total_count = cur.fetchone()[0]
         conn.close()
-        print(f"📤 PostgreSQL: Inserted {inserted_count} new customers. Total: {total_count}")
+        print(f"📤 PostgreSQL: Inserted/Updated {inserted_count} customers. Total: {total_count}")
     except Exception as e:
         print(f"❌ PostgreSQL load failed: {e}")
 
@@ -233,22 +309,23 @@ def load_to_snowflake(df):
     try:
         cur = ctx.cursor()
         
-        print(f"🔄 Loading {len(df)} customers to Snowflake...")
+        print(f"🔄 Loading {len(df)} transformed customers to Snowflake...")
         
-        # Convert DataFrame to tuples
-        data = [tuple(row) for row in df[['customer_id', 'first_name', 'last_name', 'email', 'city']].values]
+        # Convert DataFrame to tuples (include new columns)
+        data = [tuple(row) for row in df[['customer_id', 'first_name', 'last_name', 'email', 
+                                        'city', 'full_name', 'email_domain']].values]
         
-        # Use executemany for batch processing (more memory efficient)
+        # Use executemany for batch processing
         batch_size = 1000
         inserted_count = 0
         
         for i in range(0, len(data), batch_size):
             batch = data[i:i + batch_size]
             
-            # Use parameterized query with executemany
+            # Use parameterized query with executemany (include new columns)
             insert_query = """
-                INSERT INTO DIM_CUSTOMERS (customer_id, first_name, last_name, email, city)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO DIM_CUSTOMERS (customer_id, first_name, last_name, email, city, full_name, email_domain)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
             """
             
             cur.executemany(insert_query, batch)
@@ -262,7 +339,7 @@ def load_to_snowflake(df):
         total_count = cur.fetchone()[0]
         ctx.close()
         
-        print(f"❄️ Snowflake: Successfully loaded {inserted_count} customers. Total: {total_count}")
+        print(f"❄️ Snowflake: Successfully loaded {inserted_count} transformed customers. Total: {total_count}")
         
     except Exception as e:
         print(f"❌ Snowflake load failed: {e}")
@@ -298,7 +375,7 @@ def verify_snowflake_data():
 with DAG(
     DAG_ID,
     default_args={'owner': 'data_engineer', 'retries': 1},
-    description='Dual ETL pipeline: PostgreSQL + Snowflake',
+    description='ETL pipeline: Extract, Transform, Load to PostgreSQL + Snowflake',
     start_date=datetime(2024, 1, 1),
     schedule_interval='0 6 * * *',
     catchup=False
@@ -307,9 +384,16 @@ with DAG(
     start = DummyOperator(task_id='start')
     create = PythonOperator(task_id='create_tables', python_callable=create_tables)
     extract = PythonOperator(task_id='extract_customers', python_callable=extract_customers)
+    
+    # NEW TRANSFORMATION TASK
+    transform = PythonOperator(
+        task_id='transform_customers', 
+        python_callable=transform_customers
+    )
+    
     load = PythonOperator(task_id='load_customers', python_callable=load_customers)
-    verify = PythonOperator(task_id='verify_snowflake_data', python_callable=verify_snowflake_data)  # ADD THIS
+    verify = PythonOperator(task_id='verify_snowflake_data', python_callable=verify_snowflake_data)
     end = DummyOperator(task_id='end')
 
-    start >> create >> extract >> load >> verify >> end  
-
+    # UPDATED WORKFLOW WITH TRANSFORMATION
+    start >> create >> extract >> transform >> load >> verify >> end
