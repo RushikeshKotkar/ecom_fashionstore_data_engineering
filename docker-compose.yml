@@ -11,14 +11,21 @@
       - postgres_de_data:/var/lib/postgresql/data
     networks:
       - default
-      - ecommerce_network  # Add this
+      - ecommerce_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U de_user -d data_warehouse"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   airflow-webserver:
-    image: apache/airflow:2.7.0
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.airflow
     mem_limit: 2g
     mem_reservation: 1g
-
     environment:
+      # Airflow Core
       AIRFLOW__WEBSERVER__WORKERS: 2
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql://de_user:de_password@postgres-de:5432/data_warehouse
@@ -27,38 +34,98 @@
       AIRFLOW__WEBSERVER__SECRET_KEY: "your_secret_key_here_12345"
       AIRFLOW__LOGGING__REMOTE_LOGGING: "false"
       AIRFLOW__WEBSERVER__BASE_URL: "http://localhost:8082"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: "UTC"
       
-      # Your Snowflake Credentials
+      # Snowflake Credentials
       SNOWFLAKE_USER: "RUSHIKESHKOTKAR"
       SNOWFLAKE_PASSWORD: "Rushikesh@1350"  
       SNOWFLAKE_ACCOUNT: "OXZKSFT-KT83090"
       SNOWFLAKE_WAREHOUSE: "COMPUTE_WH"
       SNOWFLAKE_DATABASE: "ECOMMERCE_DB"
       SNOWFLAKE_SCHEMA: "PUBLIC"
+      
+      # DBT Configuration
+      DBT_PROFILES_DIR: /opt/airflow/dbt
+      DBT_PROJECT_DIR: /opt/airflow/dbt
     ports:
       - "8082:8080"
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./airflow/logs:/opt/airflow/logs
-      - ./dbt:/opt/airflow/dbt  # ← ADDED DBT VOLUME MOUNT
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./dbt:/opt/airflow/dbt
+      - ./data:/opt/airflow/data
     depends_on:
-      - postgres-de
+      postgres-de:
+        condition: service_healthy
     networks:
       - default
-      - ecommerce_network  # Add this
+      - ecommerce_network
     command: ["airflow", "webserver"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
 
   airflow-scheduler:
-    image: apache/airflow:2.7.0
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.airflow
+    mem_limit: 2g
+    mem_reservation: 1g
     environment:
+      # Airflow Core
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql://de_user:de_password@postgres-de:5432/data_warehouse
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__WEBSERVER__SECRET_KEY: "your_secret_key_here_12345"
       AIRFLOW__LOGGING__REMOTE_LOGGING: "false"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: "UTC"
       
-      # Your Snowflake Credentials
+      # Snowflake Credentials
+      SNOWFLAKE_USER: "RUSHIKESHKOTKAR"
+      SNOWFLAKE_PASSWORD: "Rushikesh@1350" 
+      SNOWFLAKE_ACCOUNT: "OXZKSFT-KT83090"
+      SNOWFLAKE_WAREHOUSE: "COMPUTE_WH"
+      SNOWFLAKE_DATABASE: "ECOMMERCE_DB"
+      SNOWFLAKE_SCHEMA: "PUBLIC"
+      
+      # DBT Configuration
+      DBT_PROFILES_DIR: /opt/airflow/dbt
+      DBT_PROJECT_DIR: /opt/airflow/dbt
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./dbt:/opt/airflow/dbt
+      - ./data:/opt/airflow/data
+    depends_on:
+      postgres-de:
+        condition: service_healthy
+      airflow-webserver:
+        condition: service_healthy
+    networks:
+      - default
+      - ecommerce_network
+    command: ["airflow", "scheduler"]
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Optional: Add a dbt service for testing
+  dbt-debug:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.airflow
+    profiles:
+      - default
+    environment:
+      DBT_PROFILES_DIR: /opt/airflow/dbt
+      DBT_PROJECT_DIR: /opt/airflow/dbt
       SNOWFLAKE_USER: "RUSHIKESHKOTKAR"
       SNOWFLAKE_PASSWORD: "Rushikesh@1350" 
       SNOWFLAKE_ACCOUNT: "OXZKSFT-KT83090"
@@ -66,20 +133,20 @@
       SNOWFLAKE_DATABASE: "ECOMMERCE_DB"
       SNOWFLAKE_SCHEMA: "PUBLIC"
     volumes:
-      - ./airflow/dags:/opt/airflow/dags
-      - ./airflow/logs:/opt/airflow/logs
-      - ./dbt:/opt/airflow/dbt  # ← ADDED DBT VOLUME MOUNT
-    depends_on:
-      - postgres-de
+      - ./dbt:/opt/airflow/dbt
     networks:
       - default
-      - ecommerce_network  # Add this
-    command: ["airflow", "scheduler"]
+      - ecommerce_network
+    command: ["dbt", "debug"]
+    depends_on:
+      - airflow-webserver
 
 volumes:
   postgres_de_data:
+  airflow_logs:
+  dbt_data:
 
 networks:
   ecommerce_network:
     external: true
-    name: ecommerce_clothing_analytics_default  # Connect to existing network
+    name: ecommerce_clothing_analytics_default

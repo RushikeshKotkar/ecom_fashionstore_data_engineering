@@ -1,12 +1,30 @@
 ﻿FROM apache/airflow:2.7.0
 
 USER root
-RUN apt-get update && apt-get install -y gcc python3-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    apt-get install -y gcc python3-dev curl && \
+    rm -rf /var/lib/apt/lists/*
 USER airflow
 
-# Install Python packages
+# Copy requirements first for better caching
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
 
-# NEW: Copy dbt project into container
+# Install Python packages
+RUN pip install --no-cache-dir -r requirements.txt && \
+    pip install --no-cache-dir dbt-core dbt-snowflake
+
+# Copy dbt project
 COPY dbt/ /opt/airflow/dbt/
+
+# Set proper permissions
+USER root
+RUN chown -R airflow:root /opt/airflow/dbt && \
+    chmod -R 755 /opt/airflow/dbt
+USER airflow
+
+# Initialize dbt
+WORKDIR /opt/airflow/dbt
+RUN dbt deps --profiles-dir /opt/airflow/dbt --project-dir /opt/airflow/dbt
+
+# Set working directory back to airflow
+WORKDIR /opt/airflow

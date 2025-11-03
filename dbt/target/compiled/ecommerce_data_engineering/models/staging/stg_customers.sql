@@ -1,15 +1,15 @@
 
 
-select
+SELECT
     customer_id,
-    trim(first_name) as first_name,
-    trim(last_name) as last_name,
-    lower(trim(email)) as email,
+    TRIM(first_name) AS first_name,
+    TRIM(last_name) AS last_name,
+    LOWER(TRIM(email)) AS email,
     gender,
     age,
-    trim(city) as city,
+    TRIM(city) AS city,
     country,
     registration_date
-from ECOMMERCE_DB.PUBLIC.raw_customers
-where customer_id is not null
-  and email is not null
+FROM ECOMMERCE_DB.PUBLIC.raw_customers
+WHERE customer_id IS NOT NULL
+  AND email IS NOT NULL

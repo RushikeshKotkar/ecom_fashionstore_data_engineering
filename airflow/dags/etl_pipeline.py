@@ -123,32 +123,38 @@ def create_tables():
     
     return "Tables ready"
 
-def extract_customers_raw():
-    """Extract ALL columns from source for raw data layer"""
-    conn = connect_source_db()
+def extract_and_load_full_dataset():
+    """Extract and load ALL 33.7M customers directly in batches - MEMORY EFFICIENT"""
+    source_conn = connect_source_db()
+    snowflake_conn = connect_snowflake()
+    
+    if not snowflake_conn:
+        print("❌ Snowflake connection failed")
+        return
 
     try:
-        # First, get total count for logging
-        cursor = conn.cursor()
+        # Get total count for logging
+        cursor = source_conn.cursor()
         cursor.execute("SELECT COUNT(*) FROM customers")
         total_customers = cursor.fetchone()[0]
         cursor.close()
 
-        print(f"🚀 Starting RAW extraction from {total_customers:,} customers...")
-        print("📋 Extracting ALL columns for raw data layer...")
+        print(f"🚀 Starting FULL extraction & loading of {total_customers:,} customers...")
+        
+        # Clear existing data
+        snowflake_cur = snowflake_conn.cursor()
+        snowflake_cur.execute("TRUNCATE TABLE raw_customers")
+        print("🧹 Cleared existing raw_customers table")
 
-        # Extract only a sample for testing (50k records)
-        sample_size = 50000
-        batch_size = 5000
-
-        all_customers = []
+        # Process in manageable batches
+        batch_size = 5000  # Smaller batches to avoid memory issues
         offset = 0
+        total_loaded = 0
+        
+        while True:
+            print(f"🔄 Processing batch {offset:,} to {offset + batch_size:,}...")
 
-        while offset < sample_size:
-            print(f"🔄 Extracting batch {offset} to {offset + batch_size}...")
-
-            cursor = conn.cursor()
-            # USE ACTUAL COLUMNS FROM SOURCE DATABASE
+            cursor = source_conn.cursor()
             cursor.execute(f"""
                 SELECT 
                     customer_id, first_name, last_name, email, gender, age, city, country,
@@ -163,96 +169,10 @@ def extract_customers_raw():
 
             rows = cursor.fetchall()
             if not rows:
-                break
+                break  # No more records
 
-            # Convert to DataFrame with ACTUAL columns
-            columns = [
-                'customer_id', 'first_name', 'last_name', 'email', 'gender', 'age', 'city', 'country',
-                'registration_date', 'password', 'phone_verified', 'email_verified',
-                'phone_verification_code', 'email_verification_token', 
-                'phone_verification_sent_at', 'email_verification_sent_at',
-                'address', 'state', 'pincode', 'phone'
-            ]
-            df_batch = pd.DataFrame(rows, columns=columns)
-            all_customers.append(df_batch)
-
-            offset += len(rows)
-            print(f"📥 Extracted {len(rows):,} customers with {len(columns)} columns (Total: {offset:,})")
-
-            cursor.close()
-
-            # Clear memory
-            import gc
-            gc.collect()
-
-            if offset >= sample_size:
-                print(f"🛑 Reached test limit of {sample_size:,} customers")
-                break
-
-        if all_customers:
-            final_df = pd.concat(all_customers, ignore_index=True)
-            print(f"🎯 SUCCESS: Extracted {len(final_df):,} customers with {len(final_df.columns)} columns")
-            print(f"🔍 Columns extracted: {list(final_df.columns)}")
-            return final_df
-        else:
-            print("❌ No data extracted")
-            return pd.DataFrame()
-
-    except Exception as e:
-        print(f"❌ Extraction failed: {e}")
-        import traceback
-        traceback.print_exc()
-        return pd.DataFrame()
-    finally:
-        conn.close()
-        print("🔧 Database connection closed")
-
-def load_raw_to_snowflake(**context):
-    """Load raw, untransformed data to Snowflake with timestamp handling"""
-    customers_df = context['ti'].xcom_pull(task_ids='extract_customers_raw')
-    
-    if customers_df.empty:
-        print("❌ No data to load")
-        return "No data loaded"
-    
-    print(f"🔄 Loading RAW data to Snowflake: {len(customers_df)} customers...")
-    print(f"📊 RAW DataFrame columns: {list(customers_df.columns)}")
-    
-    ctx = connect_snowflake()
-    if not ctx:
-        print("❌ Skipping Snowflake load - connection failed")
-        return "Snowflake connection failed"
-    
-    try:
-        cur = ctx.cursor()
-        
-        # Truncate raw table first (for idempotency)
-        cur.execute("TRUNCATE TABLE raw_customers")
-        print("🧹 Truncated raw_customers table")
-        
-        # Convert DataFrame and handle timestamp conversions
-        data = []
-        for _, row in customers_df.iterrows():
-            # Convert pandas Timestamp to Python datetime for Snowflake compatibility
-            row_data = []
-            for val in row:
-                if pd.isna(val):
-                    row_data.append(None)
-                elif isinstance(val, pd.Timestamp):
-                    row_data.append(val.to_pydatetime())
-                else:
-                    row_data.append(val)
-            data.append(tuple(row_data))
-        
-        # Use executemany for batch processing
-        batch_size = 1000
-        inserted_count = 0
-        
-        for i in range(0, len(data), batch_size):
-            batch = data[i:i + batch_size]
-            
-            # Parameterized query for ACTUAL columns
-            insert_query = """
+            # Load directly to Snowflake without storing in memory
+            snowflake_cur.executemany("""
                 INSERT INTO raw_customers (
                     customer_id, first_name, last_name, email, gender, age, city, country,
                     registration_date, password, phone_verified, email_verified,
@@ -260,85 +180,105 @@ def load_raw_to_snowflake(**context):
                     phone_verification_sent_at, email_verification_sent_at,
                     address, state, pincode, phone
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """
+            """, rows)
+
+            batch_count = len(rows)
+            total_loaded += batch_count
+            offset += batch_count
             
-            cur.executemany(insert_query, batch)
-            inserted_count += len(batch)
-            
-            if (i // batch_size) % 10 == 0:
-                print(f"📤 Snowflake RAW: Loaded {inserted_count}/{len(customers_df)} customers...")
+            print(f"📤 Loaded {batch_count:,} customers to Snowflake (Total: {total_loaded:,})")
+
+            cursor.close()
+
+            # Progress tracking
+            if total_loaded % 100000 == 0:
+                progress_pct = (total_loaded / total_customers) * 100
+                print(f"📈 Progress: {total_loaded:,} / {total_customers:,} ({progress_pct:.1f}%)")
+
+            # Small delay to prevent overwhelming resources
+            import time
+            time.sleep(0.1)
+
+        # Verify final count
+        snowflake_cur.execute("SELECT COUNT(*) FROM raw_customers")
+        final_count = snowflake_cur.fetchone()[0]
         
-        # Get final count
-        cur.execute("SELECT COUNT(*) FROM raw_customers")
-        total_count = cur.fetchone()[0]
-        ctx.close()
-        
-        print(f"❄️ Snowflake RAW: Successfully loaded {inserted_count} raw customers. Total: {total_count}")
-        return f"Loaded {inserted_count} raw customers to Snowflake"
-        
+        snowflake_cur.close()
+        snowflake_conn.close()
+
+        print(f"🎯 SUCCESS: Loaded {final_count:,} customers to Snowflake")
+        return f"Loaded {final_count} customers"
+
     except Exception as e:
-        print(f"❌ Snowflake RAW load failed: {e}")
+        print(f"❌ Extraction/Loading failed: {e}")
         import traceback
         traceback.print_exc()
-        return f"RAW load failed: {e}"
+        return f"Failed: {e}"
+    finally:
+        source_conn.close()
+        print("🔧 Database connections closed")
 
 def run_dbt_transformations():
     """Run dbt transformations using Python subprocess"""
     import subprocess
     import os
-    import sys
+    
+    dbt_dir = '/opt/airflow/dbt'
     
     try:
-        # Change to dbt directory
-        dbt_dir = '/opt/airflow/dbt'
+        print("🔄 Running dbt transformations...")
+        print(f"Changing to dbt directory: {dbt_dir}")
+        
+        # Change to dbt directory first
         original_dir = os.getcwd()
         os.chdir(dbt_dir)
-        
-        print("🔄 Running dbt transformations...")
         print(f"Current directory: {os.getcwd()}")
-        print(f"Python executable: {sys.executable}")
         
-        # Try multiple ways to run dbt
-        commands_to_try = [
-            [sys.executable, '-m', 'dbt', 'run'],
+        # Test dbt connection first (with proper directory context)
+        print("🔧 Testing dbt connection...")
+        test_result = subprocess.run(
+            ['dbt', 'debug'],
+            capture_output=True,
+            text=True,
+            cwd=dbt_dir  # Explicitly set working directory
+        )
+        
+        print(f"dbt debug return code: {test_result.returncode}")
+        print(f"dbt debug stdout: {test_result.stdout}")
+        print(f"dbt debug stderr: {test_result.stderr}")
+        
+        if test_result.returncode != 0:
+            print(f"❌ dbt debug failed")
+            # Don't raise exception yet, try running dbt anyway
+            print("⚠️ Continuing with dbt run despite debug failure...")
+        
+        # Run dbt transformations
+        print("🚀 Running dbt transformations...")
+        result = subprocess.run(
             ['dbt', 'run'],
-            ['/home/airflow/.local/bin/dbt', 'run']
-        ]
+            capture_output=True,
+            text=True,
+            cwd=dbt_dir  # Explicitly set working directory
+        )
         
-        for cmd in commands_to_try:
-            try:
-                print(f"Trying command: {' '.join(cmd)}")
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=300  # 5 minute timeout
-                )
-                
-                if result.returncode == 0:
-                    print("✅ dbt transformations completed successfully!")
-                    print("dbt output:", result.stdout)
-                    os.chdir(original_dir)  # Return to original directory
-                    return "dbt run successful"
-                else:
-                    print(f"Command failed with return code {result.returncode}")
-                    print("STDOUT:", result.stdout)
-                    print("STDERR:", result.stderr)
-                    
-            except FileNotFoundError:
-                print(f"Command not found: {cmd[0]}")
-                continue
-            except subprocess.TimeoutExpired:
-                print(f"Command timed out: {' '.join(cmd)}")
-                os.chdir(original_dir)
-                raise
+        print(f"dbt run return code: {result.returncode}")
+        print(f"dbt run stdout: {result.stdout}")
+        print(f"dbt run stderr: {result.stderr}")
         
-        # If all commands failed
-        raise Exception("All dbt command attempts failed")
+        if result.returncode == 0:
+            print("✅ dbt transformations completed successfully!")
+            os.chdir(original_dir)
+            return "dbt run successful"
+        else:
+            print(f"❌ dbt run failed with return code {result.returncode}")
+            os.chdir(original_dir)
+            raise Exception(f"dbt run failed: {result.stderr}")
             
     except Exception as e:
         print(f"❌ Error running dbt: {e}")
-        os.chdir(original_dir)
+        # Ensure we return to original directory even on error
+        if 'original_dir' in locals():
+            os.chdir(original_dir)
         raise
 
 def verify_final_data():
@@ -394,26 +334,19 @@ with DAG(
     start = DummyOperator(task_id='start')
     create = PythonOperator(task_id='create_tables', python_callable=create_tables)
     
-    # UPDATED: Extract RAW data (all columns)
-    extract_raw = PythonOperator(
-        task_id='extract_customers_raw', 
-        python_callable=extract_customers_raw
+    # UPDATED: Combined extract and load for memory efficiency
+    extract_and_load = PythonOperator(
+        task_id='extract_and_load_full_dataset', 
+        python_callable=extract_and_load_full_dataset
     )
     
-    # NEW: Load raw data to Snowflake
-    load_raw = PythonOperator(
-        task_id='load_raw_to_snowflake', 
-        python_callable=load_raw_to_snowflake
-    )
-    
-    # NEW: Run dbt transformations with PythonOperator
+    # Run dbt transformations
     run_dbt = PythonOperator(
         task_id='run_dbt_transformations',
-        python_callable=run_dbt_transformations,
-        dag=dag
+        python_callable=run_dbt_transformations
     )
     
-    # UPDATED: Verify final data from dbt
+    # Verify final data from dbt
     verify_final = PythonOperator(
         task_id='verify_final_data', 
         python_callable=verify_final_data
@@ -421,5 +354,5 @@ with DAG(
     
     end = DummyOperator(task_id='end')
 
-    # UPDATED WORKFLOW: ELT with dbt
-    start >> create >> extract_raw >> load_raw >> run_dbt >> verify_final >> end
+    # UPDATED WORKFLOW: Combined extract & load for memory efficiency
+    start >> create >> extract_and_load >> run_dbt >> verify_final >> end
