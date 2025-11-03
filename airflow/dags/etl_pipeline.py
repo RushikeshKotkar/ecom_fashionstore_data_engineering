@@ -1,12 +1,13 @@
 ﻿from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.operators.dummy import DummyOperator
+from airflow.operators.bash import BashOperator
 from datetime import datetime
 import psycopg2
 import pandas as pd
 import os
 
-DAG_ID = "customer_etl_pipeline"
+DAG_ID = "customer_elt_pipeline"
 
 # PostgreSQL Connections
 def connect_source_db():
@@ -60,7 +61,8 @@ def connect_snowflake():
         return None
 
 def create_tables():
-    # Create PostgreSQL table
+    """Create tables for raw data and let dbt handle transformed tables"""
+    # Create PostgreSQL table (keep for operational needs)
     conn_pg = connect_postgres_db()
     cur_pg = conn_pg.cursor()
     cur_pg.execute("""
@@ -79,24 +81,40 @@ def create_tables():
     conn_pg.close()
     print("✅ PostgreSQL table created/verified")
     
-    # Create Snowflake table
+    # Create Snowflake RAW table (for storing all source data)
     ctx_sf = connect_snowflake()
     if ctx_sf:
         try:
             cur_sf = ctx_sf.cursor()
+            
+            # Create raw table with ACTUAL source columns
             cur_sf.execute("""
-                CREATE TABLE IF NOT EXISTS dim_customers (
+                CREATE TABLE IF NOT EXISTS raw_customers (
                     customer_id INTEGER,
                     first_name STRING,
                     last_name STRING,
                     email STRING,
+                    gender STRING,
+                    age INTEGER,
                     city STRING,
-                    full_name STRING,
-                    email_domain STRING,
+                    country STRING,
+                    registration_date TIMESTAMP,
+                    password STRING,
+                    phone_verified BOOLEAN,
+                    email_verified BOOLEAN,
+                    phone_verification_code STRING,
+                    email_verification_token STRING,
+                    phone_verification_sent_at TIMESTAMP,
+                    email_verification_sent_at TIMESTAMP,
+                    address STRING,
+                    state STRING,
+                    pincode STRING,
+                    phone STRING,
                     loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
                 )
             """)
-            print("✅ Snowflake table created/verified")
+            print("✅ Snowflake RAW table created/verified")
+            
             ctx_sf.close()
         except Exception as e:
             print(f"❌ Snowflake table creation failed: {e}")
@@ -105,8 +123,8 @@ def create_tables():
     
     return "Tables ready"
 
-def extract_customers():
-    """Memory-efficient extraction for 33.7M customers"""
+def extract_customers_raw():
+    """Extract ALL columns from source for raw data layer"""
     conn = connect_source_db()
 
     try:
@@ -116,7 +134,8 @@ def extract_customers():
         total_customers = cursor.fetchone()[0]
         cursor.close()
 
-        print(f"🚀 Starting extraction from {total_customers:,} customers...")
+        print(f"🚀 Starting RAW extraction from {total_customers:,} customers...")
+        print("📋 Extracting ALL columns for raw data layer...")
 
         # Extract only a sample for testing (50k records)
         sample_size = 50000
@@ -129,8 +148,14 @@ def extract_customers():
             print(f"🔄 Extracting batch {offset} to {offset + batch_size}...")
 
             cursor = conn.cursor()
+            # USE ACTUAL COLUMNS FROM SOURCE DATABASE
             cursor.execute(f"""
-                SELECT customer_id, first_name, last_name, email, city
+                SELECT 
+                    customer_id, first_name, last_name, email, gender, age, city, country,
+                    registration_date, password, phone_verified, email_verified,
+                    phone_verification_code, email_verification_token, 
+                    phone_verification_sent_at, email_verification_sent_at,
+                    address, state, pincode, phone
                 FROM customers
                 ORDER BY customer_id
                 LIMIT {batch_size} OFFSET {offset}
@@ -140,12 +165,19 @@ def extract_customers():
             if not rows:
                 break
 
-            # Convert to DataFrame
-            df_batch = pd.DataFrame(rows, columns=['customer_id', 'first_name', 'last_name', 'email', 'city'])
+            # Convert to DataFrame with ACTUAL columns
+            columns = [
+                'customer_id', 'first_name', 'last_name', 'email', 'gender', 'age', 'city', 'country',
+                'registration_date', 'password', 'phone_verified', 'email_verified',
+                'phone_verification_code', 'email_verification_token', 
+                'phone_verification_sent_at', 'email_verification_sent_at',
+                'address', 'state', 'pincode', 'phone'
+            ]
+            df_batch = pd.DataFrame(rows, columns=columns)
             all_customers.append(df_batch)
 
             offset += len(rows)
-            print(f"📥 Extracted {len(rows):,} customers (Total: {offset:,})")
+            print(f"📥 Extracted {len(rows):,} customers with {len(columns)} columns (Total: {offset:,})")
 
             cursor.close()
 
@@ -159,161 +191,58 @@ def extract_customers():
 
         if all_customers:
             final_df = pd.concat(all_customers, ignore_index=True)
-            print(f"🎯 SUCCESS: Extracted {len(final_df):,} customers")
-            print(f"🔍 DEBUG: Returning DataFrame with shape {final_df.shape}")
-            return final_df  # EXPLICIT RETURN
+            print(f"🎯 SUCCESS: Extracted {len(final_df):,} customers with {len(final_df.columns)} columns")
+            print(f"🔍 Columns extracted: {list(final_df.columns)}")
+            return final_df
         else:
             print("❌ No data extracted")
-            return pd.DataFrame()  # EXPLICIT RETURN
+            return pd.DataFrame()
 
     except Exception as e:
         print(f"❌ Extraction failed: {e}")
         import traceback
         traceback.print_exc()
-        return pd.DataFrame()  # EXPLICIT RETURN
+        return pd.DataFrame()
     finally:
         conn.close()
         print("🔧 Database connection closed")
 
-def transform_customers(**context):
-    """Transform the extracted customer data"""
-    # Pull data from the extraction task
-    customers_df = context['ti'].xcom_pull(task_ids='extract_customers')
-    
-    if customers_df.empty:
-        print("❌ No data to transform")
-        return pd.DataFrame()
-    
-    print(f"🔄 Starting transformation on {len(customers_df)} customers...")
-    print(f"📊 Original data shape: {customers_df.shape}")
-    
-    # Make a copy to avoid modifying the original
-    transformed_df = customers_df.copy()
-    
-    # ========== TRANSFORMATION LOGIC ==========
-    
-    # 1. CLEANING: Standardize text fields
-    print("🧹 Cleaning text fields...")
-    transformed_df['first_name'] = transformed_df['first_name'].str.title().str.strip()
-    transformed_df['last_name'] = transformed_df['last_name'].str.title().str.strip()
-    transformed_df['city'] = transformed_df['city'].str.title().str.strip()
-    
-    # 2. CLEANING: Standardize email (lowercase)
-    transformed_df['email'] = transformed_df['email'].str.lower().str.strip()
-    
-    # 3. FILTERING: Remove records with missing critical data
-    original_count = len(transformed_df)
-    transformed_df = transformed_df.dropna(subset=['customer_id', 'email'])
-    print(f"📊 Removed {original_count - len(transformed_df)} records with missing customer_id or email")
-    
-    # 4. FILTERING: Remove invalid emails
-    original_count = len(transformed_df)
-    transformed_df = transformed_df[transformed_df['email'].str.contains('@', na=False)]
-    print(f"📊 Removed {original_count - len(transformed_df)} records with invalid emails")
-    
-    # 5. ENRICHING: Add new calculated columns
-    print("✨ Adding new columns...")
-    transformed_df['full_name'] = transformed_df['first_name'] + ' ' + transformed_df['last_name']
-    
-    # 6. ENRICHING: Add domain from email
-    transformed_df['email_domain'] = transformed_df['email'].str.split('@').str[1]
-    
-    # 7. DEDUPLICATION: Remove duplicates based on customer_id (keep last occurrence)
-    original_count = len(transformed_df)
-    transformed_df = transformed_df.drop_duplicates(subset=['customer_id'], keep='last')
-    print(f"🔍 Removed {original_count - len(transformed_df)} duplicate customer records")
-    
-    # ========== DATA QUALITY CHECKS ==========
-    print("📋 Data Quality Report:")
-    print(f"   - Total records: {len(transformed_df):,}")
-    print(f"   - Null in customer_id: {transformed_df['customer_id'].isnull().sum()}")
-    print(f"   - Null in email: {transformed_df['email'].isnull().sum()}")
-    print(f"   - Unique customers: {transformed_df['customer_id'].nunique():,}")
-    print(f"   - Final data shape: {transformed_df.shape}")
-    
-    # Show sample of transformed data
-    print("🔍 Sample of transformed data:")
-    print(transformed_df[['customer_id', 'first_name', 'last_name', 'email', 'city']].head(3))
-    
-    print("✅ Transformation completed successfully")
-    return transformed_df
-
-def load_customers(**context):
-    # Pull from transform instead of extract
-    customers_df = context['ti'].xcom_pull(task_ids='transform_customers')
+def load_raw_to_snowflake(**context):
+    """Load raw, untransformed data to Snowflake with timestamp handling"""
+    customers_df = context['ti'].xcom_pull(task_ids='extract_customers_raw')
     
     if customers_df.empty:
         print("❌ No data to load")
         return "No data loaded"
     
-    print(f"🔄 Starting to load {len(customers_df)} transformed customers...")
-    print(f"📊 Transformed DataFrame columns: {list(customers_df.columns)}")
+    print(f"🔄 Loading RAW data to Snowflake: {len(customers_df)} customers...")
+    print(f"📊 RAW DataFrame columns: {list(customers_df.columns)}")
     
-    results = []
-    
-    # Load to PostgreSQL (existing)
-    try:
-        load_to_postgres(customers_df)
-        results.append("PostgreSQL: Success")
-    except Exception as e:
-        print(f"❌ PostgreSQL load failed but continuing: {e}")
-        results.append("PostgreSQL: Failed")
-    
-    # Load to Snowflake (new)
-    try:
-        load_to_snowflake(customers_df)
-        results.append("Snowflake: Success")
-    except Exception as e:
-        print(f"❌ Snowflake load failed but continuing: {e}")
-        results.append("Snowflake: Failed")
-    
-    return f"Load results: {', '.join(results)}"
-
-def load_to_postgres(df):
-    try:
-        conn = connect_postgres_db()
-        cur = conn.cursor()
-        
-        inserted_count = 0
-        for _, row in df.iterrows():
-            cur.execute("""
-                INSERT INTO dim_customers (customer_id, first_name, last_name, email, city, full_name, email_domain)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (customer_id) DO UPDATE SET
-                    first_name = EXCLUDED.first_name,
-                    last_name = EXCLUDED.last_name,
-                    email = EXCLUDED.email,
-                    city = EXCLUDED.city,
-                    full_name = EXCLUDED.full_name,
-                    email_domain = EXCLUDED.email_domain,
-                    loaded_at = CURRENT_TIMESTAMP
-            """, (row['customer_id'], row['first_name'], row['last_name'], row['email'], 
-                  row['city'], row['full_name'], row['email_domain']))
-            if cur.rowcount > 0:
-                inserted_count += 1
-        
-        conn.commit()
-        cur.execute("SELECT COUNT(*) FROM dim_customers")
-        total_count = cur.fetchone()[0]
-        conn.close()
-        print(f"📤 PostgreSQL: Inserted/Updated {inserted_count} customers. Total: {total_count}")
-    except Exception as e:
-        print(f"❌ PostgreSQL load failed: {e}")
-
-def load_to_snowflake(df):
     ctx = connect_snowflake()
     if not ctx:
         print("❌ Skipping Snowflake load - connection failed")
-        return
+        return "Snowflake connection failed"
     
     try:
         cur = ctx.cursor()
         
-        print(f"🔄 Loading {len(df)} transformed customers to Snowflake...")
+        # Truncate raw table first (for idempotency)
+        cur.execute("TRUNCATE TABLE raw_customers")
+        print("🧹 Truncated raw_customers table")
         
-        # Convert DataFrame to tuples (include new columns)
-        data = [tuple(row) for row in df[['customer_id', 'first_name', 'last_name', 'email', 
-                                        'city', 'full_name', 'email_domain']].values]
+        # Convert DataFrame and handle timestamp conversions
+        data = []
+        for _, row in customers_df.iterrows():
+            # Convert pandas Timestamp to Python datetime for Snowflake compatibility
+            row_data = []
+            for val in row:
+                if pd.isna(val):
+                    row_data.append(None)
+                elif isinstance(val, pd.Timestamp):
+                    row_data.append(val.to_pydatetime())
+                else:
+                    row_data.append(val)
+            data.append(tuple(row_data))
         
         # Use executemany for batch processing
         batch_size = 1000
@@ -322,30 +251,98 @@ def load_to_snowflake(df):
         for i in range(0, len(data), batch_size):
             batch = data[i:i + batch_size]
             
-            # Use parameterized query with executemany (include new columns)
+            # Parameterized query for ACTUAL columns
             insert_query = """
-                INSERT INTO DIM_CUSTOMERS (customer_id, first_name, last_name, email, city, full_name, email_domain)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO raw_customers (
+                    customer_id, first_name, last_name, email, gender, age, city, country,
+                    registration_date, password, phone_verified, email_verified,
+                    phone_verification_code, email_verification_token, 
+                    phone_verification_sent_at, email_verification_sent_at,
+                    address, state, pincode, phone
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """
             
             cur.executemany(insert_query, batch)
             inserted_count += len(batch)
             
             if (i // batch_size) % 10 == 0:
-                print(f"📤 Snowflake: Loaded {inserted_count}/{len(df)} customers...")
+                print(f"📤 Snowflake RAW: Loaded {inserted_count}/{len(customers_df)} customers...")
         
         # Get final count
-        cur.execute("SELECT COUNT(*) FROM DIM_CUSTOMERS")
+        cur.execute("SELECT COUNT(*) FROM raw_customers")
         total_count = cur.fetchone()[0]
         ctx.close()
         
-        print(f"❄️ Snowflake: Successfully loaded {inserted_count} transformed customers. Total: {total_count}")
+        print(f"❄️ Snowflake RAW: Successfully loaded {inserted_count} raw customers. Total: {total_count}")
+        return f"Loaded {inserted_count} raw customers to Snowflake"
         
     except Exception as e:
-        print(f"❌ Snowflake load failed: {e}")
+        print(f"❌ Snowflake RAW load failed: {e}")
+        import traceback
+        traceback.print_exc()
+        return f"RAW load failed: {e}"
 
-def verify_snowflake_data():
-    """Verify data was loaded to Snowflake"""
+def run_dbt_transformations():
+    """Run dbt transformations using Python subprocess"""
+    import subprocess
+    import os
+    import sys
+    
+    try:
+        # Change to dbt directory
+        dbt_dir = '/opt/airflow/dbt'
+        original_dir = os.getcwd()
+        os.chdir(dbt_dir)
+        
+        print("🔄 Running dbt transformations...")
+        print(f"Current directory: {os.getcwd()}")
+        print(f"Python executable: {sys.executable}")
+        
+        # Try multiple ways to run dbt
+        commands_to_try = [
+            [sys.executable, '-m', 'dbt', 'run'],
+            ['dbt', 'run'],
+            ['/home/airflow/.local/bin/dbt', 'run']
+        ]
+        
+        for cmd in commands_to_try:
+            try:
+                print(f"Trying command: {' '.join(cmd)}")
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=300  # 5 minute timeout
+                )
+                
+                if result.returncode == 0:
+                    print("✅ dbt transformations completed successfully!")
+                    print("dbt output:", result.stdout)
+                    os.chdir(original_dir)  # Return to original directory
+                    return "dbt run successful"
+                else:
+                    print(f"Command failed with return code {result.returncode}")
+                    print("STDOUT:", result.stdout)
+                    print("STDERR:", result.stderr)
+                    
+            except FileNotFoundError:
+                print(f"Command not found: {cmd[0]}")
+                continue
+            except subprocess.TimeoutExpired:
+                print(f"Command timed out: {' '.join(cmd)}")
+                os.chdir(original_dir)
+                raise
+        
+        # If all commands failed
+        raise Exception("All dbt command attempts failed")
+            
+    except Exception as e:
+        print(f"❌ Error running dbt: {e}")
+        os.chdir(original_dir)
+        raise
+
+def verify_final_data():
+    """Verify final transformed data from dbt"""
     ctx = connect_snowflake()
     if not ctx:
         print("❌ Cannot verify - Snowflake connection failed")
@@ -354,28 +351,41 @@ def verify_snowflake_data():
     try:
         cur = ctx.cursor()
         
-        # Check count
-        cur.execute("SELECT COUNT(*) FROM DIM_CUSTOMERS")
+        # Check count in final dbt model (assuming it's called dim_customers)
+        cur.execute("SELECT COUNT(*) FROM dim_customers")
         count = cur.fetchone()[0]
-        print(f"✅ Snowflake verification: {count:,} customers loaded")
+        print(f"✅ Final data verification: {count:,} customers in dim_customers")
         
-        # Show sample
-        cur.execute("SELECT customer_id, first_name, last_name, email, city FROM DIM_CUSTOMERS LIMIT 5")
-        print("🔍 Sample records:")
+        # Show sample of final transformed data
+        cur.execute("""
+            SELECT customer_id, full_name, email, city, customer_segment, age 
+            FROM dim_customers 
+            LIMIT 5
+        """)
+        print("🔍 Sample final records:")
         for row in cur.fetchall():
             print(f"   {row}")
             
+        # Show data lineage
+        cur.execute("""
+            SELECT 
+                (SELECT COUNT(*) FROM raw_customers) as raw_count,
+                (SELECT COUNT(*) FROM dim_customers) as final_count
+        """)
+        lineage = cur.fetchone()
+        print(f"📊 Data Lineage - Raw: {lineage[0]:,}, Final: {lineage[1]:,}")
+            
         ctx.close()
-        return f"Verified {count} customers"
+        return f"Verified {count} customers in final table"
         
     except Exception as e:
-        print(f"❌ Verification failed: {e}")
-        return "Verification failed"
+        print(f"❌ Final verification failed: {e}")
+        return "Final verification failed"
 
 with DAG(
     DAG_ID,
     default_args={'owner': 'data_engineer', 'retries': 1},
-    description='ETL pipeline: Extract, Transform, Load to PostgreSQL + Snowflake',
+    description='ELT pipeline: Extract, Load Raw, Transform with dbt to Snowflake',
     start_date=datetime(2024, 1, 1),
     schedule_interval='0 6 * * *',
     catchup=False
@@ -383,17 +393,33 @@ with DAG(
 
     start = DummyOperator(task_id='start')
     create = PythonOperator(task_id='create_tables', python_callable=create_tables)
-    extract = PythonOperator(task_id='extract_customers', python_callable=extract_customers)
     
-    # NEW TRANSFORMATION TASK
-    transform = PythonOperator(
-        task_id='transform_customers', 
-        python_callable=transform_customers
+    # UPDATED: Extract RAW data (all columns)
+    extract_raw = PythonOperator(
+        task_id='extract_customers_raw', 
+        python_callable=extract_customers_raw
     )
     
-    load = PythonOperator(task_id='load_customers', python_callable=load_customers)
-    verify = PythonOperator(task_id='verify_snowflake_data', python_callable=verify_snowflake_data)
+    # NEW: Load raw data to Snowflake
+    load_raw = PythonOperator(
+        task_id='load_raw_to_snowflake', 
+        python_callable=load_raw_to_snowflake
+    )
+    
+    # NEW: Run dbt transformations with PythonOperator
+    run_dbt = PythonOperator(
+        task_id='run_dbt_transformations',
+        python_callable=run_dbt_transformations,
+        dag=dag
+    )
+    
+    # UPDATED: Verify final data from dbt
+    verify_final = PythonOperator(
+        task_id='verify_final_data', 
+        python_callable=verify_final_data
+    )
+    
     end = DummyOperator(task_id='end')
 
-    # UPDATED WORKFLOW WITH TRANSFORMATION
-    start >> create >> extract >> transform >> load >> verify >> end
+    # UPDATED WORKFLOW: ELT with dbt
+    start >> create >> extract_raw >> load_raw >> run_dbt >> verify_final >> end
